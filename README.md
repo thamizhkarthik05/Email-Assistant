@@ -39,3 +39,49 @@ cd backend
 .\.venv\Scripts\Activate.ps1
 pytest
 ```
+
+---
+
+## Phase 2 — Email Connectivity & Authentication
+
+Phase 2 adds a secure local email connectivity layer (IMAP/SMTP) on top of the Phase 1 foundation. No email intelligence, classification, or AI workflows are implemented in this phase.
+
+### 1. Backend email API
+From `backend/` with the virtual environment activated:
+```powershell
+.\.venv\Scripts\Activate.ps1
+uvicorn app.main:app --reload --port 8000
+```
+Email endpoints (CORS-enabled for the Vite frontend on `:5173`):
+- `GET    /api/email/providers`   — supported providers (non-sensitive)
+- `POST   /api/email/configure`   — configure an email account
+- `POST   /api/email/test/imap`   — test IMAP connectivity & authentication
+- `POST   /api/email/test/smtp`   — test SMTP connectivity & authentication (NOOP only)
+- `GET    /api/email/status`      — connection status (no credentials)
+- `GET    /api/email/folders`     — list IMAP mailbox folders
+- `GET    /api/email/inbox`       — recent inbox message metadata
+- `GET    /api/email/inbox/{uid}` — metadata for one message
+- `DELETE /api/email/disconnect`  — disconnect and clear credentials from memory
+
+Swagger docs: `http://127.0.0.1:8000/docs`
+
+### 2. Frontend email connection interface
+From `frontend/`:
+```powershell
+npm install
+npm run dev -- --port 5173
+```
+Open `http://localhost:5173/` and use the **Connect an email account** card to select a provider, enter credentials, and test IMAP/SMTP connectivity.
+
+### 3. Run all backend tests
+```powershell
+cd backend
+.\.venv\Scripts\Activate.ps1
+pytest
+```
+
+### Security notes
+- Credentials are accepted via the API and held in backend memory only; they are never returned in responses, never logged, and never written to disk (Phase 2 limitation).
+- TLS is enforced with certificate validation. No email is ever sent during connectivity tests (SMTP `NOOP` only).
+- See `DEVELOPMENT_GUIDE.md` and `docs/PHASE_2_EMAIL_CONNECTIVITY.md` for full details.
+

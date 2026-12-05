@@ -9,6 +9,8 @@ from fastapi.responses import JSONResponse
 
 from app.config import get_settings
 from app.llm import check_ollama_health
+from app.api.email_routes import router as email_router
+from app.services.email.email_exceptions import EmailError
 
 settings = get_settings()
 
@@ -31,6 +33,29 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(email_router)
+
+
+@app.exception_handler(EmailError)
+async def email_error_handler(request: Request, exc: EmailError):
+    """Return typed email errors as structured JSON without leaking credentials.
+
+    The error body is ``exc.to_dict()`` directly (no extra ``detail`` wrapper)
+    so API consumers can read ``error``/``message``/``details`` at top level.
+    """
+    code = exc.code
+    if code == "message_not_found":
+        http_status = 404
+    elif code == "authentication_failed":
+        http_status = 401
+    else:
+        http_status = 400
+    logger.warning("Email error on %s %s: %s (code=%s)", request.method, request.url.path, exc.message, code)
+    return JSONResponse(
+        status_code=http_status,
+        content=exc.to_dict(),
+    )
 
 
 @app.exception_handler(Exception)

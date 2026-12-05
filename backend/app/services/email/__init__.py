@@ -1,0 +1,41 @@
+"""MailMind AI email connectivity service package."""
+
+from .email_exceptions import (  # noqa: F401
+    ConnectionTimeoutError,
+    DNSResolutionError,
+    EmailAuthenticationError,
+    EmailConfigurationError,
+    EmailConnectionError,
+    EmailError,
+    EmailSecurityError,
+    IMAPConnectionError,
+    InvalidEmailError,
+    InvalidHostnameError,
+    InvalidPortError,
+    MailboxUnavailableError,
+    MissingCredentialsError,
+    MessageNotFoundError,
+    ProviderResponseError,
+    SMTPConnectionError,
+    TLSConnectionError,
+)
+
+__all__ = [
+    "ConnectionTimeoutError",
+    "DNSResolutionError",
+    "EmailAuthenticationError",
+    "EmailConfigurationError",
+    "EmailConnectionError",
+    "EmailError",
+    "EmailSecurityError",
+    "IMAPConnectionError",
+    "InvalidEmailError",
+    "InvalidHostnameError",
+    "InvalidPortError",
+    "MailboxUnavailableError",
+    "MissingCredentialsError",
+    "MessageNotFoundError",
+    "ProviderResponseError",
+    "SMTPConnectionError",
+    "TLSConnectionError",
+]

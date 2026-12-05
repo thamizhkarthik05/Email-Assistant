@@ -692,3 +692,285 @@ cd backend
 | 1.5 | FastAPI Backend Foundation | **Completed** |
 | 1.6 | React Frontend Foundation | **Completed** *(graphical browser check pending manual verification)* |
 | 1.7 | Git and Configuration Management | **Completed** |
+| 2.1 | Email Provider Configuration & Validation | **Completed** |
+| 2.2 | Secure Email Exceptions & Schemas | **Completed** |
+| 2.3 | IMAP Connection Service | **Completed** |
+| 2.4 | SMTP Connection Service | **Completed** |
+| 2.5 | Email Account Management | **Completed** |
+| 2.6 | FastAPI Email Integration | **Completed** |
+| 2.7 | React Email Connection Interface | **Completed** |
+
+---
+
+## 9. Phase 2 – Email Connectivity & Authentication
+
+### Module 2.1 – Email Provider Configuration & Validation
+
+#### Module Objective
+Establish a configurable, provider-aware email connectivity foundation. The user can select Gmail, Outlook / Microsoft 365, Yahoo Mail, or a custom IMAP/SMTP provider. Provider hostnames, ports, and security modes are defined as defaults only and must be verified against official provider documentation before production use.
+
+#### Technologies Used
+- Python `dataclasses` (frozen provider config)
+- Pydantic v2 (request/response schemas, email validation)
+- Existing `backend/app/services/` and `backend/app/schemas/` directories
+
+#### Architecture
+`api/email_routes.py` → `services/email/email_account_service.py` → `services/email/email_config.py` (provider defaults) + `services/email/email_exceptions.py` (typed errors) → `schemas/email_account.py` (Pydantic request/response).
+
+#### Implementation Process
+1. Created `backend/app/services/email/__init__.py` — package marker + public exception exports.
+2. Created `backend/app/services/email/email_exceptions.py` — credential-safe exception hierarchy (`EmailError` base with `to_dict()` that redacts `password`/`credential`/`secret`/`token` from details).
+3. Created `backend/app/services/email/email_config.py` — `IMAPSettings`, `SMTPSettings`, `EmailProviderConfig` dataclasses; built-in Gmail/Outlook/Yahoo/custom defaults; `get_provider_config()` and `list_providers()`.
+4. Created `backend/app/schemas/email_account.py` — Pydantic schemas (`EmailAccountConfigureRequest`, `EmailAccountConfigureResponse`, `EmailConnectionStatus`, `DisconnectResponse`, `ProviderInfo`). Email validated via regex (no new dependency). Password accepted on input, never echoed on output.
+5. Created `backend/app/schemas/email.py` — `FolderInfo`, `EmailMetadata`, `InboxListResponse`.
+6. Created `backend/tests/test_email_config.py` — 8 unit tests (provider metadata non-sensitive, defaults per provider, custom blanks, unsupported provider error, case-insensitivity, registry non-empty).
+
+#### Important Code
+- `email_config.py:list_providers()` — returns only non-sensitive metadata for the frontend.
+- `email_account.py:EmailAccountConfigureRequest.password` — `Optional[str]`; present on request schemas, absent from all response schemas.
+
+#### Technical Concepts
+- **Provider defaults are not guarantees**: A correct IMAP hostname does not imply authentication will work (app passwords, OAuth2, tenant policies, etc.).
+- **Credential-minimal schema design**: Request schemas carry passwords; response schemas never do. This prevents accidental credential leakage through API responses.
+
+#### Engineering Decisions
+- **No new Python dependencies** for Phase 2 beyond those already in `requirements.txt` (imap-tools, pydantic, python-dotenv, httpx all present). Email validation uses a regex rather than adding `email-validator`.
+- **In-memory account only** for Phase 2: passwords are held in RAM during the session and never written to disk. This avoids inventing an encryption system. Documented limitation: credentials do not survive a backend restart.
+- **Case-insensitive provider lookup** for robustness.
+
+#### Security Considerations
+- Passwords never logged, never returned in API responses, never persisted to disk (Phase 2).
+- `EmailError.to_dict()` redacts sensitive keys from `details` before any serialization.
+- `.env` already gitignored; `.env.example` templates provided.
+
+#### Common Errors
+- `EmailConfigurationError` / code `unsupported_provider` when an unknown provider key is supplied.
+
+#### How the Module Is Tested
+`pytest -v tests/test_email_config.py` — 8 passed, pure unit tests, no network, no credentials.
+
+#### Reusability
+The provider-config + exception + schema pattern transfers to any Agentic AI system that must connect to external services (e.g., a cybersecurity agent connecting to a SIEM, or a research agent connecting to an archive API).
+
+#### Verification
+- `pytest -v tests/test_email_config.py`: **8 passed**.
+- Full backend regression (`pytest -q`): **42 passed** (34 Phase 1 + 8 Phase 2 Module 1).
+
+### Module 2.2 – Secure Email Exceptions & Schemas
+Consolidated with Module 2.1 above; see `email_exceptions.py`, `schemas/email_account.py`, and `schemas/email.py`.
+
+### Module 2.3 – IMAP Connection Service
+
+#### Module Objective
+Provide a reusable, secure IMAP connection and mailbox-access service built on the already-approved `imap-tools` dependency. Handles connection, authentication, folder listing, inbox selection, and lightweight recent-message metadata retrieval. No email bodies, categorization, or AI analysis occur in this phase.
+
+#### Technologies Used
+- `imap-tools` (`MailBox`) — already in `backend/requirements.txt`
+- Python `socket`, `ssl`, `logging`
+
+#### Architecture
+`email_account_service.py` → `IMAPService` → `imap_tools.MailBox` → remote IMAP server.
+
+#### Implementation Process
+1. Created `backend/app/services/email/imap_service.py`.
+2. `IMAPService.__init__` accepts email, password, host, port, security mode, timeout, username — all held in memory only.
+3. `connect()` builds `MailBox(host, port, timeout)`, calls `login(...)`, and maps transport errors to typed exceptions (`DNSResolutionError`, `TLSConnectionError`, `ConnectionTimeoutError`, `EmailAuthenticationError`, `IMAPConnectionError`).
+4. `disconnect()` calls `logout()` in a `finally`-safe cleanup that never raises.
+5. `list_folders()` returns `FolderInfo` entries; `select_folder(name)` selects a mailbox; `fetch_recent(limit)` and `get_message_metadata(uid)` return `EmailMetadata` (headers only, no bodies).
+
+#### Important Code
+- `connect()` exception mapping — every failure path becomes a typed, credential-free exception.
+- `_message_to_metadata()` — extracts `uid`, `message_id` (from headers), sender (`from_`), recipient, subject, date, read flag from `MailMessage`.
+
+#### Technical Concepts
+- **UIDs are stable, sequence numbers are not**: Metadata is keyed by IMAP UID.
+- **Headers only**: `fetch()` is used without downloading bodies, keeping Phase 2 lightweight.
+
+#### Engineering Decisions
+- **imap-tools** used instead of raw `imaplib` because it is already a declared dependency and simplifies UID/folder handling.
+- **Timeouts** on both construction and login to avoid hanging.
+
+#### Security Considerations
+- Password held in `_password` (private attribute), never logged.
+- SSL/TLS enforced by port (993) and certificate validation is NOT disabled.
+
+#### Common Errors
+- `MailboxLoginError` → `EmailAuthenticationError` (invalid app password).
+- `socket.gaierror` → `DNSResolutionError` (bad hostname).
+- Unknown folder → `MailboxUnavailableError`.
+
+#### How the Module Is Tested
+`pytest -v tests/test_imap_service.py` — 15 passed, fully mocked `MailBox`.
+
+#### Verification
+- `pytest -v tests/test_imap_service.py`: **15 passed**.
+- Full backend regression: **82 passed** (34 Phase 1 + 48 Phase 2).
+
+### Module 2.4 – SMTP Connection Service
+
+#### Module Objective
+Provide a reusable, secure SMTP connection and authentication service using Python's standard-library `smtplib`. Supports SSL and STARTTLS, and offers a safe connectivity test (NOOP only) that never sends an email.
+
+#### Technologies Used
+- `smtplib`, `ssl`, `socket`, `logging` (all standard library)
+
+#### Architecture
+`email_account_service.py` → `SMTPService` → `smtplib.SMTP`/`SMTP_SSL` → remote SMTP server.
+
+#### Implementation Process
+1. Created `backend/app/services/email/smtp_service.py`.
+2. `connect()` uses `SMTP_SSL` for SSL mode, or plain `SMTP` + `starttls()` for STARTTLS mode, with `ssl.create_default_context()` for certificate validation.
+3. `authenticate()` calls `login(...)`, mapping `SMTPAuthenticationError` to `EmailAuthenticationError`.
+4. `test_connection()` performs connect + authenticate + `noop()` — verifies reachability and credentials without submitting any message.
+5. `disconnect()` calls `quit()` in cleanup-safe fashion.
+
+#### Important Code
+- `test_connection()` — the only SMTP action exposed in Phase 2; deliberately excludes `sendmail`/`send_message`.
+
+#### Technical Concepts
+- **Distinguish connection, authentication, submission**: Phase 2 only verifies the first two. Message submission (actual sending) is a Phase 3+ capability requiring explicit user authorization.
+
+#### Engineering Decisions
+- **Standard library only** for SMTP (no new dependency).
+- **`ssl.create_default_context()`** ensures certificate validation is enabled.
+
+#### Security Considerations
+- Password held in memory only, never logged.
+- No email is ever sent during `test_connection()` (NOOP only).
+
+#### Common Errors
+- `SMTPAuthenticationError` → `EmailAuthenticationError`.
+- `socket.gaierror` → `DNSResolutionError`; `ssl.SSLError` → `TLSConnectionError`.
+
+#### How the Module Is Tested
+`pytest -v tests/test_smtp_service.py` — 12 passed, fully mocked `smtplib`.
+
+#### Verification
+- `pytest -v tests/test_smtp_service.py`: **12 passed**.
+- Full backend regression: **82 passed**.
+
+### Module 2.5 – Email Account Management
+
+#### Module Objective
+Orchestrate IMAPService and SMTPService for a single configured account. Provides configure / test-imap / test-smtp / status / folders / inbox / disconnect through a module-level singleton consumed by FastAPI routes.
+
+#### Technologies Used
+- `app.services.email.imap_service.IMAPService`
+- `app.services.email.smtp_service.SMTPService`
+- `app.services.email.email_config.get_provider_config`
+
+#### Architecture
+`api/email_routes.py` → `email_account_service` (singleton) → `IMAPService` / `SMTPService`.
+
+#### Implementation Process
+1. Created `backend/app/services/email/email_account_service.py`.
+2. `configure(request)` validates the provider, merges provider defaults with user overrides, stores the account in memory (password never written to disk), and returns a credential-free response.
+3. `test_imap()` / `test_smtp()` create the corresponding service, connect/authenticate, and keep the live service attached to the singleton.
+4. `get_status()` returns `EmailConnectionStatus` (no credentials).
+5. `disconnect()` closes both services and clears every credential field from memory.
+
+#### Important Code
+- Module-level `email_account_service = EmailAccountService()` singleton (single-account Phase 2 design).
+- All credential fields set to `None` on `disconnect()`.
+
+#### Technical Concepts
+- **In-memory-only credentials**: avoids inventing an encryption system for Phase 2; documented limitation that credentials do not survive a restart.
+
+#### Engineering Decisions
+- **Single account** for Phase 2; multi-account/multi-user deferred to later phases.
+- **No disk persistence** of passwords — no encryption keys to manage or leak in this phase.
+
+#### Security Considerations
+- Password never appears in `get_status()` or any response.
+- `disconnect()` explicitly zeroes credential references.
+
+#### Common Errors
+- `MissingCredentialsError` when no account is configured or password is absent.
+- `IMAPConnectionError` ("not_connected") when folders/inbox requested before a successful IMAP test.
+
+#### How the Module Is Tested
+`pytest -v tests/test_email_connection.py` — 14 passed, mocked `IMAPService`/`SMTPService`.
+
+#### Verification
+- `pytest -v tests/test_email_connection.py`: **14 passed**.
+- Full backend regression: **82 passed**.
+
+### Module 2.6 – FastAPI Email Integration
+
+#### Module Objective
+Expose the email connectivity layer through clean, typed FastAPI routes consumed by the React dashboard.
+
+#### Technologies Used
+- FastAPI `APIRouter`, Pydantic v2 schemas, status codes
+
+#### Architecture
+`api/email_routes.py` → `email_account_service` singleton → `IMAPService`/`SMTPService`; centralized `EmailError` exception handler in `app/main.py`.
+
+#### Implementation Process
+1. Created `backend/app/api/__init__.py` and `backend/app/api/email_routes.py`.
+2. Routes: `GET /api/email/providers`, `POST /api/email/configure`, `POST /api/email/test/imap`, `POST /api/email/test/smtp`, `GET /api/email/status`, `GET /api/email/folders`, `GET /api/email/inbox`, `GET /api/email/inbox/{uid}`, `DELETE /api/email/disconnect`.
+3. Registered `email_router` in `app/main.py` via `app.include_router(email_router)`.
+4. Added `@app.exception_handler(EmailError)` returning `exc.to_dict()` directly (credential-free), with status-code mapping (400/401/404).
+5. Created `backend/tests/test_email_api.py` — 16 passed using TestClient + mocked service singleton.
+
+#### Important Code
+- `_handle_email_error` / exception handler maps typed errors to safe JSON; passwords never appear.
+- Routes are thin (HTTP only); business logic stays in the service layer.
+
+#### Security Considerations
+- `EmailError.to_dict()` redacts `password`/`credential`/`secret`/`token` from `details`.
+- No stack traces leak to clients.
+
+#### Common Errors
+- `message_not_found` → 404; `authentication_failed` → 401; config/validation errors → 400.
+
+#### How the Module Is Tested
+`pytest -v tests/test_email_api.py` — 16 passed.
+
+#### Verification
+- `pytest -v tests/test_email_api.py`: **16 passed**.
+- Full backend regression: **98 passed** (34 Phase 1 + 48 Phase 2 services + 16 Phase 2 API).
+
+### Module 2.7 – React Email Connection Interface
+
+#### Module Objective
+Add a minimal email connection UI to the existing React dashboard without redesigning it.
+
+#### Technologies Used
+- React 19, Vite, vanilla CSS (existing `index.css`)
+- Existing `services/api.js` request client (extended with email functions)
+
+#### Architecture
+`EmailConnectionCard` → `useEmailConnection()` hook → `services/api.js` (email functions) → FastAPI `/api/email/*`.
+
+#### Implementation Process
+1. Extended `frontend/src/services/api.js` with `fetchProviders`, `configureAccount`, `testImap`, `testSmtp`, `fetchEmailStatus`, `fetchFolders`, `fetchInbox`, `disconnectAccount`. Enhanced `requestJson` to surface backend error messages/status.
+2. Created `frontend/src/hooks/useEmailConnection.js` — providers/status/folders/inbox state, configure/test/disconnect actions, loading and error handling.
+3. Created components: `EmailProviderSelector`, `EmailConfigurationForm`, `EmailConnectionStatus`, `ConnectionTestButton`, `EmailConnectionCard`.
+4. Added email component styles to `frontend/src/index.css`.
+5. Integrated `EmailConnectionCard` into `frontend/src/pages/DashboardPage.jsx`.
+
+#### Important Code
+- `useEmailConnection` — centralizes email state and actions, following the existing `useBackendStatus` pattern.
+- `EmailConfigurationForm` — password field never echoed; validation messages; no browser storage of credentials.
+- `requestJson` error handling surfaces `body.message` from 4xx responses.
+
+#### Security Considerations
+- No credentials in `localStorage`/`sessionStorage`.
+- Password sent over HTTPS-only (local TLS) to backend; backend never returns it.
+- Frontend never sees backend secrets.
+
+#### Common Errors
+- Backend 4xx errors surfaced as form/submit alerts.
+- Loading states on configure and test buttons.
+
+#### How the Module Is Tested
+- `npm run build` — **PASS** (40 modules transformed).
+
+#### Reusability
+- Hook + component pattern transfers to other service-connection UIs in Agentic AI dashboards.
+
+---
+
+
+

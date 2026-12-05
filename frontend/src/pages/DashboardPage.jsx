@@ -1,4 +1,5 @@
 import { SystemStatusCard } from "../components/SystemStatusCard";
+import { EmailConnectionCard } from "../components/EmailConnectionCard";
 import { useBackendStatus } from "../hooks/useBackendStatus";
 
 export function DashboardPage() {
@@ -33,6 +34,8 @@ export function DashboardPage() {
           lastChecked={lastChecked}
           onRefresh={refresh}
         />
+
+        <EmailConnectionCard />
 
         <section className="card" aria-labelledby="architecture-heading">
           <h2 id="architecture-heading" className="card-title">
