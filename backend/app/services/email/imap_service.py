@@ -5,6 +5,7 @@ are held in memory only and are never logged or returned to API consumers.
 """
 
 import logging
+import re
 import socket
 import ssl
 from typing import List, Optional
@@ -285,9 +286,74 @@ class IMAPService:
             )
         return self._message_to_metadata(messages[0])
 
-    # ------------------------------------------------------------------ #
-    # Helpers
-    # ------------------------------------------------------------------ #
+    def fetch_message_raw(self, uid: str) -> Optional[bytes]:
+        """Fetch raw RFC822 bytes for a single message identified by UID.
+
+        Used by Phase 3 email processing to obtain full message content
+        for MIME parsing. Returns ``None`` if the message is not found.
+        """
+        if not self.is_connected():
+            raise IMAPConnectionError(
+                "IMAP session is not open",
+                code="not_connected",
+            )
+        if self._selected_folder is None:
+            self.select_folder("INBOX")
+
+        try:
+            typ, data = self._mailbox.client.fetch(uid, "(RFC822)")  # type: ignore[attr-defined]
+        except Exception as exc:  # imaplib errors
+            logger.warning("IMAP raw fetch failed for %s: %s", uid, exc)
+            raise IMAPConnectionError(
+                f"IMAP raw fetch failed for message {uid}",
+                code="fetch_failed",
+                details={"uid": uid},
+            ) from exc
+
+        if typ != "OK" or not data:
+            return None
+
+        # imaplib returns a list of (uid, bytes) tuples or raw bytes.
+        for item in data:
+            if isinstance(item, tuple) and len(item) == 2:
+                return item[1]
+            if isinstance(item, bytes):
+                return item
+        return None
+
+    def get_uid_validity(self, mailbox: str = "INBOX") -> Optional[str]:
+        """Return the current UIDVALIDITY for a mailbox.
+
+        Selects the folder and parses the UIDVALIDITY from the SELECT
+        response. Used to detect UIDVALIDITY changes that invalidate
+        previously cached UIDs.
+        """
+        if not self.is_connected():
+            raise IMAPConnectionError(
+                "IMAP session is not open",
+                code="not_connected",
+            )
+        try:
+            typ, data = self._mailbox.client.select(mailbox)  # type: ignore[attr-defined]
+        except Exception as exc:
+            logger.warning("IMAP select failed for %s: %s", mailbox, exc)
+            raise IMAPConnectionError(
+                f"IMAP select failed for {mailbox}",
+                code="fetch_failed",
+                details={"mailbox": mailbox},
+            ) from exc
+
+        if typ != "OK" or not data:
+            return None
+        # data[0] is like b"123 (UIDVALIDITY 98765)"
+        raw = data[0]
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        match = re.search(r"UIDVALIDITY\s+(\S+)", raw)
+        if match:
+            return match.group(1)
+        return None
+
     def _message_to_metadata(self, msg) -> EmailMetadata:
         """Convert an imap-tools MailMessage to EmailMetadata."""
         headers = getattr(msg, "headers", {}) or {}

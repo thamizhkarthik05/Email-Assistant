@@ -223,6 +223,24 @@ class EmailAccountService:
             last_error=self._last_error,
         )
 
+    def get_imap_config(self) -> Optional[dict]:
+        """Return IMAP connection parameters for the configured account.
+
+        Includes the password because the sync service needs it to
+        establish its own connection. Intended for internal backend use
+        only; never returned through the API.
+        """
+        if not self._configured or not self._password:
+            return None
+        return {
+            "email_address": self._email_address,
+            "password": self._password,
+            "imap_host": self._imap_host,
+            "imap_port": self._imap_port,
+            "imap_security": self._imap_security,
+            "username": self._username,
+        }
+
     def list_folders(self):
         """List IMAP folders using the live IMAP service."""
         self._require_configured()
