@@ -365,22 +365,20 @@ def get_sync_status(
 )
 def get_stats(
     account_id: str = Query(..., description="Stable account identifier"),
+    mailbox: Optional[str] = Query(default=None, description="Optional mailbox filter"),
 ) -> dict:
     """Return processing statistics for one account.
 
-    Includes total emails, attachment counts. Intended for dashboard widgets.
+    Includes total emails and attachment counts calculated from persisted records.
     """
     with session_scope() as session:
         from app.database.repositories import EmailRepository, AttachmentRepository
         email_repo = EmailRepository()
-        emails = email_repo.list_emails(session, account_id)
-        total = len(emails)
-        # Count attachments across all emails.
         att_repo = AttachmentRepository()
-        att_count = 0
-        for email in emails:
-            atts = att_repo.get_attachments(session, email.id)
-            att_count += len(atts)
+        total = email_repo.count_emails(session, account_id, mailbox=mailbox)
+        att_count = att_repo.count_attachments_for_account(
+            session, account_id, mailbox=mailbox
+        )
         return {
             "total_emails": total,
             "total_attachments": att_count,

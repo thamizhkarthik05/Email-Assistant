@@ -3,10 +3,11 @@
 import logging
 from typing import List, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.database.models.attachment_model import EmailAttachment
+from app.database.models.email_model import ProcessedEmail
 
 logger = logging.getLogger("mailmind.database.attachment_repository")
 
@@ -53,6 +54,21 @@ class AttachmentRepository:
             EmailAttachment.email_id == email_id
         ).order_by(EmailAttachment.position)
         return list(session.execute(stmt).scalars().all())
+
+    def count_attachments_for_account(
+        self,
+        session: Session,
+        account_id: str,
+        mailbox: Optional[str] = None,
+    ) -> int:
+        stmt = (
+            select(func.count(EmailAttachment.id))
+            .join(ProcessedEmail, EmailAttachment.email_id == ProcessedEmail.id)
+            .where(ProcessedEmail.account_id == account_id)
+        )
+        if mailbox is not None:
+            stmt = stmt.where(ProcessedEmail.mailbox == mailbox)
+        return int(session.execute(stmt).scalar_one() or 0)
 
     def delete_attachments_for_email(
         self, session: Session, email_id: int

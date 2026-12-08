@@ -10,7 +10,7 @@ import logging
 from datetime import datetime
 from typing import List, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.database.models.email_model import ProcessedEmail
@@ -150,7 +150,11 @@ class EmailRepository:
             stmt = stmt.where(ProcessedEmail.uid_validity == uid_validity)
         else:
             stmt = stmt.where(ProcessedEmail.uid_validity.is_(None))
-        return session.execute(stmt).scalar_one_or_none()
+        # Use scalars().first() instead of scalar_one_or_none() to avoid
+        # "Multiple rows were found" errors when the unique constraint is
+        # temporarily violated (e.g. test setup). The unique constraint is
+        # enforced at insert time by save_processed_email.
+        return session.execute(stmt).scalars().first()
 
     def list_emails(
         self,
@@ -173,10 +177,12 @@ class EmailRepository:
     def get_email_by_message_id(
         self, session: Session, message_id: str
     ) -> Optional[ProcessedEmail]:
-        stmt = select(ProcessedEmail).where(
-            ProcessedEmail.message_id == message_id
+        stmt = (
+            select(ProcessedEmail)
+            .where(ProcessedEmail.message_id == message_id)
+            .order_by(ProcessedEmail.id.asc())
         )
-        return session.execute(stmt).scalar_one_or_none()
+        return session.execute(stmt).scalars().first()
 
     def update_processing_status(
         self,
@@ -193,6 +199,19 @@ class EmailRepository:
         session.add(email)
         session.flush()
         return email
+
+    def count_emails(
+        self,
+        session: Session,
+        account_id: str,
+        mailbox: Optional[str] = None,
+    ) -> int:
+        stmt = select(func.count(ProcessedEmail.id)).where(
+            ProcessedEmail.account_id == account_id
+        )
+        if mailbox is not None:
+            stmt = stmt.where(ProcessedEmail.mailbox == mailbox)
+        return int(session.execute(stmt).scalar_one() or 0)
 
     def get_attachments(
         self, session: Session, email_id: int

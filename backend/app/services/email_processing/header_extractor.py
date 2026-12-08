@@ -84,10 +84,13 @@ def extract_recipients(message: Message, header_name: str) -> List[EmailRecipien
     recipients: List[EmailRecipient] = []
     header_key = header_name.lower()
     for name, addr in pairs:
+        # Ensure email_address is always a string — guard against
+        # getaddresses() returning a tuple in certain header formats.
+        addr_str = addr if isinstance(addr, str) else None
         recipients.append(
             EmailRecipient(
                 display_name=_normalize_whitespace(name) or None,
-                email_address=(addr.lower() if addr else None),
+                email_address=(addr_str.lower() if addr_str else None),
                 recipient_type=header_key,
             )
         )

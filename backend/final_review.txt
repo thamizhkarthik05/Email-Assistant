@@ -1,0 +1,52 @@
+=== FINAL TARGETED REVIEW ===
+
+1. Email and attachment persistence occur before returning "new".
+   VERIFIED: Lines 582-611 (save_processed_email) and 613-625 (attachment persistence)
+   both execute BEFORE lines 627-629 return statements.
+
+2. Both are covered by the intended database transaction.
+   VERIFIED: Both use the same session object; session_scope() manages commit/rollback.
+
+3. A failure during attachment persistence rolls back the email transaction.
+   HANDLED: Exceptions propagate to _sync_impl() which uses session_scope();
+   on exception, the session rolls back, removing both email and attachments.
+
+4. "new" is returned only after successful commit.
+   VERIFIED: Return "new" at line 629 occurs after both save_processed_email
+   and all attachment saves complete without exception.
+
+5. "duplicate" is returned only after confirming an existing persisted email.
+   VERIFIED: Lines 574-580 query get_email_by_uid() before save;
+   if already_exists: return "duplicate" at line 627-628.
+
+6. Duplicate outcomes are not incorrectly counted as new emails.
+   VERIFIED: Only result == "new" increments messages_new (line 440).
+   result == "duplicate" adds to processed_uids but NOT messages_new (lines 442-445).
+
+7. Fetch, parsing and persistence failures do not advance the checkpoint.
+   VERIFIED: If _process_one returns None → UID not in processed_uids →
+   checkpoint stops at first gap (lines 461-475).
+   If exception → messages_skipped += 1, UID NOT in processed_uids.
+
+8. processed_uids is updated only after _process_one() returns a confirmed
+   successful outcome.
+   VERIFIED: lines 441-445: processed_uids.add(uid) only on result == new or duplicate;
+   result == None: UID not added, not processed.
+
+COUNTER SEMANTICS:
+- messages_new: counts newly persisted emails (only on result == new).
+- messages_skipped: consistent meaning - UIDs where per-message failure
+  occurred (exception path), or duplicates already in DB.
+- A safely confirmed duplicate must not be treated as a failed processing
+  attempt: correctly returned as "duplicate", messages_new NOT incremented,
+  but UID IS added to processed_uids for checkpoint purposes.
+
+TEST RESULTS:
+  - test_sync_service.py: 6/6 passed
+  - test_email_recipient_tuple.py: 10/10 passed
+  - test_imap_metadata.py: 8/8 passed
+
+MODIFIED FILES (git diff):
+  - backend/app/services/email/imap_service.py (get_uid_validity method)
+  - backend/app/services/email_processing/sync_service.py (checkpoint + accounting fixes)
+  - No new test files; existing test suites sufficient

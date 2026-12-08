@@ -183,12 +183,22 @@ def migrate_schema() -> None:
             )
 
 
+import tempfile
+
 def reset_engine_for_tests() -> None:
-    """Test helper: reinitialize the engine to a fresh in-memory DB.
+    """Test helper: reinitialize the engine to a fresh test database.
+
+    Uses a temporary file (not :memory:) so that all connections share
+    the same database. This is needed because TestClient creates separate
+    request contexts, each with its own connection.
 
     Only used by tests; never in production.
     """
     global _engine, _session_factory
     _engine = None
     _session_factory = None
-    init_db(":memory:")
+    # Use a temp file so that all connections share the same database.
+    # The file is not deleted so that subsequent connections can access it.
+    fd, path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    init_db(path)

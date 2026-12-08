@@ -21,7 +21,7 @@ export function EmailConnectionStatus({ status, onDisconnect, testingImap, testi
             Email Account Connection
           </h2>
           <p className="card-subtitle">
-            Configured provider:{status?.provider ? ` {status.provider}` : " none"}
+            Configured provider{" "}{status?.provider || "none"}
           </p>
         </div>
         <div className="card-actions">

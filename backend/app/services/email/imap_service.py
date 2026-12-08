@@ -4,11 +4,13 @@ Built on top of ``imap-tools`` (already a project dependency). Credentials
 are held in memory only and are never logged or returned to API consumers.
 """
 
+from __future__ import annotations
+
 import logging
 import re
 import socket
 import ssl
-from typing import List, Optional
+from typing import Dict, List, Optional, Sequence, Any
 
 from imap_tools import MailBox, AND
 from imap_tools.errors import (
@@ -33,6 +35,151 @@ from app.services.email.email_exceptions import (
 from app.schemas.email import EmailMetadata, FolderInfo
 
 logger = logging.getLogger("mailmind.email.imap")
+
+
+# ------------------------------------------------------------------ #
+# Helper: extract UID from imaplib FETCH data item
+# ------------------------------------------------------------------ #
+
+
+_UID_RE = re.compile(r"\bUID\s+(\d+)\b", re.IGNORECASE)
+
+
+def _extract_uid_from_response(data_item: Any) -> Optional[str]:
+    """Extract the UID string from an IMAP FETCH response item.
+
+    Handles standard imaplib tuples ``(b'1 (UID 101 ...)', b'raw...')``,
+    nested tuples, or direct string/int/bytes UIDs without assuming
+    response order matches request order.
+    """
+    candidates: List[Any] = []
+    if isinstance(data_item, tuple):
+        if len(data_item) >= 1:
+            candidates.append(data_item[0])
+        if len(data_item) >= 2 and isinstance(data_item[1], tuple):
+            candidates.append(data_item[1][0])
+    else:
+        candidates.append(data_item)
+
+    for candidate in candidates:
+        if isinstance(candidate, int) and not isinstance(candidate, bool):
+            return str(candidate)
+        if isinstance(candidate, bytes):
+            text = candidate.decode("utf-8", errors="replace").strip()
+        elif isinstance(candidate, str):
+            text = candidate.strip()
+        else:
+            continue
+        if not text:
+            continue
+        match = _UID_RE.search(text)
+        if match:
+            return match.group(1)
+        if text.isdigit():
+            return text
+    return None
+
+
+def _extract_raw_from_mail_message(msg: Any) -> Optional[bytes]:
+    """Extract non-empty RFC822 raw bytes from an imap-tools MailMessage or mock."""
+    raw = getattr(msg, "raw", None)
+    if isinstance(raw, bytes) and raw:
+        return raw
+    obj = getattr(msg, "obj", None)
+    if obj is not None and hasattr(obj, "as_bytes"):
+        try:
+            obj_bytes = obj.as_bytes()
+            if isinstance(obj_bytes, bytes) and obj_bytes:
+                return obj_bytes
+        except Exception:
+            return None
+    return None
+
+
+# ------------------------------------------------------------------ #
+# Bounded fetch – one IMAP fetch per sync batch, only candidate UIDs
+# ------------------------------------------------------------------ #
+
+
+def _fetch_candidate_uids(
+    mailbox: MailBox,
+    candidate_uids: Sequence[str],
+    mark_seen: bool = False,
+) -> dict[str, Optional[bytes]]:
+    """Fetch exactly the candidate UIDs in one bounded IMAP fetch.
+
+    Uses the public imap-tools 1.16.0 API:
+      mailbox.fetch(uid_list=uids, mark_seen=mark_seen, bulk=True)
+
+    If the public API returns empty (or raises), falls back to a direct
+    authenticated UID FETCH on ``mailbox.client`` using ``BODY.PEEK[]``
+    when ``mark_seen=False``, fetching only the candidate UIDs.
+
+    Returns a dict mapping str(uid) -> raw bytes (or None if not found).
+    """
+    uids = tuple(str(u).strip() for u in candidate_uids if str(u).strip())
+    if not uids:
+        return {}
+    uid_set = set(uids)
+
+    # ------------------------------------------------------------- #
+    # Path 1 – public imap-tools API: uid_list + bulk (one command)
+    # ------------------------------------------------------------- #
+    try:
+        msgs = mailbox.fetch(uid_list=uids, mark_seen=mark_seen, bulk=True)
+    except Exception:
+        msgs = []
+
+    result: dict[str, Optional[bytes]] = {}
+    has_any_result = False
+    if msgs:
+        for msg in msgs:
+            uid = str(getattr(msg, "uid", "") or "").strip()
+            raw = _extract_raw_from_mail_message(msg)
+            if uid and uid in uid_set and raw:
+                result[uid] = raw
+                has_any_result = True
+    if has_any_result:
+        for u in uids:
+            result.setdefault(u, None)
+        return result
+
+    # ------------------------------------------------------------- #
+    # Path 2 – direct authenticated UID FETCH on mailbox.client
+    # ------------------------------------------------------------- #
+    client = getattr(mailbox, "client", None)
+    if client is not None and hasattr(client, "uid"):
+        body_section = "BODY[]" if mark_seen else "BODY.PEEK[]"
+        parts = f"({body_section} UID FLAGS RFC822.SIZE)"
+        selector = ",".join(uids)
+        typ, fetch_resp = client.uid("fetch", selector, parts)
+        if typ == "OK" and fetch_resp:
+            for item in fetch_resp:
+                if not (isinstance(item, tuple) and len(item) >= 2):
+                    continue
+                uid_from_response = _extract_uid_from_response(item)
+                raw_data = item[1]
+                # Support nested tuple ((header, raw_bytes)) as well as (header, raw_bytes)
+                if isinstance(raw_data, tuple) and len(raw_data) >= 2:
+                    if uid_from_response is None:
+                        uid_from_response = _extract_uid_from_response(raw_data)
+                    raw_data = raw_data[1]
+                if (
+                    uid_from_response
+                    and uid_from_response in uid_set
+                    and isinstance(raw_data, bytes)
+                    and raw_data
+                ):
+                    result[uid_from_response] = raw_data
+
+    for u in uids:
+        result.setdefault(u, None)
+    return result
+
+
+# ------------------------------------------------------------------ #
+# IMAP Service
+# ------------------------------------------------------------------ #
 
 
 class IMAPService:
@@ -64,6 +211,19 @@ class IMAPService:
         self._mailbox: Optional[MailBox] = None
         self._connected = False
         self._selected_folder: Optional[str] = None
+        self._last_uid_validity: Optional[int] = None
+        # Cache of raw bytes fetched during the current sync batch.
+        # Scoped to one sync batch; invalidated on disconnect/reconnect,
+        # folder change, or when UIDVALIDITY changes.
+        self._fetched_messages: Dict[str, Optional[bytes]] = {}
+        self._fetched_uids: set[str] = set()
+        self._candidate_uids: Optional[List[str]] = None
+
+    def invalidate_cache(self) -> None:
+        """Clear all cached raw messages and batch state."""
+        self._fetched_messages = {}
+        self._fetched_uids = set()
+        self._candidate_uids = None
 
     # ------------------------------------------------------------------ #
     # Connection / authentication
@@ -149,6 +309,8 @@ class IMAPService:
                 self._mailbox = None
         self._connected = False
         self._selected_folder = None
+        self._last_uid_validity = None
+        self.invalidate_cache()
 
     # ------------------------------------------------------------------ #
     # Mailbox operations
@@ -195,6 +357,8 @@ class IMAPService:
             )
         try:
             self._mailbox.folder.set(name)  # type: ignore[attr-defined]
+            if self._selected_folder != name:
+                self.invalidate_cache()
             self._selected_folder = name
             logger.info("IMAP folder selected: %s", name)
         except MailboxFolderSelectError as exc:
@@ -286,47 +450,118 @@ class IMAPService:
             )
         return self._message_to_metadata(messages[0])
 
-    def fetch_message_raw(self, uid: str) -> Optional[bytes]:
-        """Fetch raw RFC822 bytes for a single message identified by UID.
+    def _set_candidate_uids(self, uids: Sequence[Any]) -> None:
+        """Identify the candidate UIDs for the current synchronization batch.
 
-        Used by Phase 3 email processing to obtain full message content
-        for MIME parsing. Returns ``None`` if the message is not found.
+        Clears any previous batch cache so stale data never leaks across batches.
         """
-        if not self.is_connected():
-            raise IMAPConnectionError(
-                "IMAP session is not open",
-                code="not_connected",
-            )
-        if self._selected_folder is None:
-            self.select_folder("INBOX")
+        self._candidate_uids = [str(u).strip() for u in uids if str(u).strip()]
+        self._fetched_messages = {}
+        self._fetched_uids = set()
 
-        try:
-            typ, data = self._mailbox.client.fetch(uid, "(RFC822)")  # type: ignore[attr-defined]
-        except Exception as exc:  # imaplib errors
-            logger.warning("IMAP raw fetch failed for %s: %s", uid, exc)
-            raise IMAPConnectionError(
-                f"IMAP raw fetch failed for message {uid}",
-                code="fetch_failed",
-                details={"uid": uid},
-            ) from exc
-
-        if typ != "OK" or not data:
+    # ------------------------------------------------------------------ #
+    # Raw message fetch – using the bounded helper
+    # ------------------------------------------------------------------ #
+    def fetch_message_raw(self, uid: Any) -> Optional[bytes]:
+        """Return raw RFC822 bytes for a message UID, or None if not found."""
+        norm_uid = str(uid).strip()
+        if not norm_uid:
             return None
 
-        # imaplib returns a list of (uid, bytes) tuples or raw bytes.
-        for item in data:
-            if isinstance(item, tuple) and len(item) == 2:
-                return item[1]
-            if isinstance(item, bytes):
-                return item
-        return None
+        was_connected = self.is_connected()
+        was_selected = self._selected_folder is not None
 
-    def get_uid_validity(self, mailbox: str = "INBOX") -> Optional[str]:
-        """Return the current UIDVALIDITY for a mailbox.
+        try:
+            # --- Cache hit: already attempted in this batch.
+            if norm_uid in self._fetched_uids:
+                cached_raw = self._fetched_messages.get(norm_uid)
+                if cached_raw is not None and (not isinstance(cached_raw, bytes) or not cached_raw):
+                    self._fetched_messages[norm_uid] = None
+                    return None
+                return cached_raw
 
-        Selects the folder and parses the UIDVALIDITY from the SELECT
-        response. Used to detect UIDVALIDITY changes that invalidate
-        previously cached UIDs.
+            # --- Bounded batch fetch path
+            if self._candidate_uids is not None:
+                if not self.is_connected():
+                    raise IMAPConnectionError(
+                        "IMAP session is not open",
+                        code="not_connected",
+                    )
+                if self._selected_folder is None:
+                    self.select_folder("INBOX")
+
+                if norm_uid not in self._candidate_uids:
+                    # UID is outside the current candidate batch; do not fetch.
+                    return None
+
+                result = _fetch_candidate_uids(
+                    self._mailbox, self._candidate_uids, mark_seen=False
+                )
+                for u, raw in result.items():
+                    self._fetched_messages[u] = raw if (isinstance(raw, bytes) and raw) else None
+                    self._fetched_uids.add(u)
+                return self._fetched_messages.get(norm_uid)
+
+            # --- Single-UID fallback (when _set_candidate_uids was not called)
+            if not self.is_connected():
+                raise IMAPConnectionError(
+                    "IMAP session is not open",
+                    code="not_connected",
+                )
+            if self._selected_folder is None:
+                self.select_folder("INBOX")
+
+            try:
+                msgs = self._mailbox.fetch(
+                    criteria=AND(uid=norm_uid),
+                    limit=1,
+                    mark_seen=False,
+                )
+            except MailboxFetchError as exc:
+                logger.warning("IMAP raw fetch failed for %s: %s", norm_uid, exc)
+                raise IMAPConnectionError(
+                    f"IMAP raw fetch failed for message {norm_uid}",
+                    code="fetch_failed",
+                    details={"uid": norm_uid},
+                ) from exc
+            except ImapToolsError as exc:
+                logger.warning("IMAP raw fetch failed for %s: %s", norm_uid, exc)
+                raise IMAPConnectionError(
+                    f"IMAP raw fetch failed for message {norm_uid}",
+                    code="fetch_failed",
+                    details={"uid": norm_uid},
+                ) from exc
+
+            if not msgs:
+                return None
+
+            for msg in msgs:
+                msg_uid = str(getattr(msg, "uid", "") or "").strip()
+                raw = _extract_raw_from_mail_message(msg)
+                if msg_uid and raw:
+                    self._fetched_messages[msg_uid] = raw
+                    self._fetched_uids.add(msg_uid)
+                    if msg_uid == norm_uid:
+                        return raw
+
+            return self._fetched_messages.get(norm_uid)
+
+        except Exception as exc:
+            logger.warning(
+                "fetch_message_raw uid=%s connected=%s selected=%s error=%s",
+                norm_uid, was_connected, was_selected, str(exc),
+            )
+            self._fetched_uids.discard(norm_uid)
+            return None
+
+    def get_uid_validity(self, mailbox: str = "INBOX") -> Optional[int]:
+        """Return the numeric UIDVALIDITY for a mailbox, or None if unavailable.
+
+        Uses the existing authenticated IMAP client: selects the mailbox
+        (triggering the server's ``* OK [UIDVALIDITY <n>]`` untagged response)
+        and reads ``client.response('UIDVALIDITY')`` per Python ``imaplib``.
+        Falls back to parsing ``UIDVALIDITY <n>`` from the SELECT response
+        payload if ``client.response`` has no value. Never fabricates a value.
         """
         if not self.is_connected():
             raise IMAPConnectionError(
@@ -343,16 +578,62 @@ class IMAPService:
                 details={"mailbox": mailbox},
             ) from exc
 
-        if typ != "OK" or not data:
+        if typ != "OK":
             return None
-        # data[0] is like b"123 (UIDVALIDITY 98765)"
-        raw = data[0]
-        if isinstance(raw, bytes):
-            raw = raw.decode("utf-8", errors="replace")
-        match = re.search(r"UIDVALIDITY\s+(\S+)", raw)
-        if match:
-            return match.group(1)
-        return None
+
+        self._selected_folder = mailbox
+
+        validity: Optional[int] = None
+
+        # Primary path: imaplib stores * OK [UIDVALIDITY <n>] in untagged_responses,
+        # retrieved via client.response('UIDVALIDITY') -> ('UIDVALIDITY', [b'<n>']).
+        try:
+            resp = self._mailbox.client.response("UIDVALIDITY")  # type: ignore[attr-defined]
+            if isinstance(resp, tuple) and len(resp) >= 2 and isinstance(resp[1], (list, tuple)):
+                for item in resp[1]:
+                    if item is None:
+                        continue
+                    if isinstance(item, int) and not isinstance(item, bool):
+                        if item >= 0:
+                            validity = item
+                            break
+                        continue
+                    if isinstance(item, bytes):
+                        text = item.decode("utf-8", errors="replace").strip()
+                    elif isinstance(item, str):
+                        text = item.strip()
+                    else:
+                        continue
+                    if text.isdigit():
+                        validity = int(text)
+                        break
+        except Exception as exc:
+            logger.debug("client.response('UIDVALIDITY') failed: %s", exc)
+
+        # Secondary path: some servers/mocks include UIDVALIDITY in select() data[0].
+        if validity is None and data:
+            for item in data:
+                if item is None:
+                    continue
+                if isinstance(item, bytes):
+                    text = item.decode("utf-8", errors="replace")
+                elif isinstance(item, str):
+                    text = item
+                else:
+                    continue
+                match = re.search(r"UIDVALIDITY\s+(\d+)", text)
+                if match:
+                    validity = int(match.group(1))
+                    break
+
+        if validity is None:
+            logger.warning("UIDVALIDITY missing or malformed for mailbox=%s", mailbox)
+            return None
+
+        if self._last_uid_validity is not None and self._last_uid_validity != validity:
+            self.invalidate_cache()
+        self._last_uid_validity = validity
+        return validity
 
     def _message_to_metadata(self, msg) -> EmailMetadata:
         """Convert an imap-tools MailMessage to EmailMetadata."""
@@ -363,11 +644,23 @@ class IMAPService:
         if not message_id:
             message_id = getattr(msg, "message_id", None)
 
+        raw_sender = getattr(msg, "from_", None)
+        if isinstance(raw_sender, (tuple, list)):
+            sender = ", ".join(str(x) for x in raw_sender if x) or None
+        else:
+            sender = str(raw_sender) if raw_sender else None
+
+        raw_to = getattr(msg, "to", None)
+        if isinstance(raw_to, (tuple, list)):
+            recipient = ", ".join(str(x) for x in raw_to if x) or None
+        else:
+            recipient = str(raw_to) if raw_to else None
+
         return EmailMetadata(
-            uid=getattr(msg, "uid", "") or "",
+            uid=str(getattr(msg, "uid", "") or ""),
             message_id=message_id,
-            sender=getattr(msg, "from_", None),
-            recipient=getattr(msg, "to", None),
+            sender=sender,
+            recipient=recipient,
             subject=getattr(msg, "subject", None),
             date=getattr(msg, "date_str", None)
             or (getattr(msg, "date", None).isoformat() if getattr(msg, "date", None) else None),

@@ -7,9 +7,10 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.api.ai_routes import router as ai_router
+from app.api.email_routes import router as email_router
 from app.config import get_settings
 from app.llm import check_ollama_health
-from app.api.email_routes import router as email_router
 from app.services.email.email_exceptions import EmailError
 
 settings = get_settings()
@@ -35,6 +36,7 @@ app.add_middleware(
 )
 
 app.include_router(email_router)
+app.include_router(ai_router)
 
 
 @app.exception_handler(EmailError)

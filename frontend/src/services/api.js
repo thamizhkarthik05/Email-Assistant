@@ -92,4 +92,49 @@ export async function disconnectAccount() {
   return requestJson("/api/email/disconnect", { method: "DELETE" });
 }
 
+// ---------------------------------------------------------------------------
+// AI Intelligence API (Phase 4)
+// ---------------------------------------------------------------------------
+
+export async function analyzeEmail(emailId, capabilities = []) {
+  return requestJson("/api/ai/analyze", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email_id: emailId, capabilities }),
+  });
+}
+
+export async function analyzeBatch(emailIds, capabilities = []) {
+  return requestJson("/api/ai/analyze/batch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email_ids: emailIds, capabilities }),
+  });
+}
+
+export async function getEmailIntelligence(emailId) {
+  return requestJson(`/api/ai/emails/${emailId}/intelligence`);
+}
+
+export async function getEmailActionItems(emailId) {
+  return requestJson(`/api/ai/emails/${emailId}/action-items`);
+}
+
+export async function reanalyzeEmail(emailId, capabilities = []) {
+  return requestJson(`/api/ai/emails/${emailId}/reanalyze`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ capabilities }),
+  });
+}
+
+export async function getJobStatus(jobId) {
+  return requestJson(`/api/ai/jobs/${jobId}`);
+}
+
+export async function getAIStatus() {
+  return requestJson("/api/ai/status");
+}
+
 export { API_BASE_URL };
+

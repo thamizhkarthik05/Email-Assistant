@@ -24,7 +24,7 @@ import os
 import platform
 import struct
 import time
-from typing import Optional
+from typing import List, Optional
 
 from app.database.session import session_scope
 from app.services.email.email_account_service import email_account_service
@@ -372,8 +372,10 @@ class SyncService:
                     session, account_id, mailbox
                 )
 
-                # Current UIDVALIDITY from the server.
-                current_uid_validity = imap_service.get_uid_validity(mailbox)
+                raw_uid_validity = imap_service.get_uid_validity(mailbox)
+                current_uid_validity = (
+                    str(raw_uid_validity) if raw_uid_validity is not None else None
+                )
 
                 # UIDVALIDITY change: UIDs are no longer valid. Log it;
                 # the dedup layer (account+mailbox+uid_validity+uid) will
@@ -392,8 +394,9 @@ class SyncService:
                 )
                 messages_found = len(uid_list)
 
-                # Determine which UIDs are new (dedup on primary identity).
+                # Identify which UIDs are new (dedup on primary identity).
                 uids_to_process: List[str] = []
+                verified_uids: set[str] = set()
                 for uid in uid_list:
                     dedup = self.dedup.check(
                         session,
@@ -407,13 +410,17 @@ class SyncService:
                         uids_to_process.append(uid)
                     else:
                         messages_skipped += 1
+                        verified_uids.add(uid)
 
-                # Process new UIDs in batches.
+                # Process new UIDs in bounded batches.
                 for batch_start in range(0, len(uids_to_process), batch_size):
                     batch = uids_to_process[batch_start:batch_start + batch_size]
+                    # Set candidate UIDs per batch so each IMAP fetch is strictly
+                    # bounded to at most batch_size UIDs and cache resets per batch.
+                    imap_service._set_candidate_uids(batch)
                     for uid in batch:
                         try:
-                            self._process_one(
+                            result = self._process_one(
                                 session=session,
                                 account_id=account_id,
                                 mailbox=mailbox,
@@ -421,7 +428,11 @@ class SyncService:
                                 current_uid_validity=current_uid_validity,
                                 fetcher=fetcher,
                             )
-                            messages_new += 1
+                            if result == 'new':
+                                messages_new += 1
+                                verified_uids.add(uid)
+                            elif result == 'duplicate':
+                                verified_uids.add(uid)
                         except EmailAuthenticationError:
                             # Permanent: surface immediately.
                             raise
@@ -434,10 +445,23 @@ class SyncService:
                         except Exception as exc:  # per-message failure
                             logger.warning("Failed to process uid=%s: %s", uid, exc)
                             messages_skipped += 1
-                            continue
 
-                # Update sync state.
-                last_uid = uids_to_process[-1] if uids_to_process else None
+                # Advance checkpoint contiguously across the ordered uid_list,
+                # stopping at the first UID not verified as processed or duplicate.
+                last_uid = None
+                if uid_list:
+                    for uid in uid_list:
+                        if uid in verified_uids:
+                            last_uid = uid
+                        else:
+                            break
+                elif (
+                    sync_state
+                    and sync_state.uid_validity == current_uid_validity
+                    and sync_state.last_processed_uid
+                ):
+                    last_uid = sync_state.last_processed_uid
+
                 self.sync_repo.mark_sync_completed(
                     session,
                     account_id=account_id,
@@ -490,11 +514,17 @@ class SyncService:
         uid: str,
         current_uid_validity: Optional[str],
         fetcher: EmailFetcher,
-    ) -> None:
-        """Process a single message end-to-end and persist it."""
+    ) -> Optional[str]:
+        """Process a single message end-to-end and persist it.
+
+        Returns:
+            'new' - a new email record was inserted
+            'duplicate' - an existing record was confirmed (updated in place)
+            None - fetch returned raw is None; processing did not complete
+        """
         raw = fetcher.fetch_raw_message(uid)
         if raw is None:
-            return
+            return None
 
         parsed: ParsedEmail = parse_email(raw)
         headers = extract_all_headers(parsed.message)
@@ -535,6 +565,16 @@ class SyncService:
             is_read=False,
         )
 
+        # Determine if this is a new email or an existing duplicate
+        # by checking the database before the idempotent insert/update.
+        already_exists = self.email_repo.get_email_by_uid(
+            session,
+            account_id=account_id,
+            mailbox=mailbox,
+            uid_validity=current_uid_validity,
+            uid=uid,
+        ) is not None
+
         saved = self.email_repo.save_processed_email(
             session,
             account_id=account_id,
@@ -543,11 +583,7 @@ class SyncService:
             uid_validity=current_uid_validity,
             message_id=email_model.message_id,
             in_reply_to=email_model.in_reply_to,
-            references=(
-                json.dumps(email_model.references, ensure_ascii=False)
-                if email_model.references
-                else None
-            ),
+            references=email_model.references or None,
             subject=email_model.subject,
             sender_name=email_model.sender_name,
             sender_email=email_model.sender_email,
@@ -579,3 +615,7 @@ class SyncService:
                 is_inline=att.is_inline,
                 position=position,
             )
+
+        if already_exists:
+            return 'duplicate'
+        return 'new'

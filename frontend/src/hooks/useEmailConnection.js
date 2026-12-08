@@ -55,14 +55,23 @@ export function useEmailConnection() {
       setError(null);
       try {
         const result = await configureAccount(account);
-        setStatus((prev) => ({
-          ...prev,
-          configured: true,
-          email_address: result.email_address,
-          provider: result.provider,
-          imap_configured: result.imap_configured,
-          smtp_configured: result.smtp_configured,
-        }));
+        // Fetch the actual backend state to ensure React state reflects
+        // the real backend singleton, not just the configure response.
+        // This fixes the dashboard/API synchronization discrepancy.
+        try {
+          const statusResult = await fetchEmailStatus();
+          setStatus(statusResult);
+        } catch (statusErr) {
+          // If status fetch fails, fall back to configure response state.
+          setStatus((prev) => ({
+            ...prev,
+            configured: true,
+            email_address: result.email_address,
+            provider: result.provider,
+            imap_configured: result.imap_configured,
+            smtp_configured: result.smtp_configured,
+          }));
+        }
         return result;
       } catch (err) {
         setLoadingError(err);
@@ -71,7 +80,7 @@ export function useEmailConnection() {
         setConfiguring(false);
       }
     },
-    [setLoadingError]
+    [setLoadingError, fetchEmailStatus]
   );
 
   const testImapAction = useCallback(async () => {
